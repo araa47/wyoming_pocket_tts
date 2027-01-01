@@ -23,6 +23,7 @@ dependencies = [
     "wyoming>=1.10.2",
     "pocket-tts>=4.0.1",
     "numpy>=1.24.0",
+    "sentence-stream>=1.0.0",
     # Not imported by this project directly, but pocket_tts.data.audio imports
     # it lazily to decode non-WAV custom voice samples (mp3/ogg/flac). Do not
     # remove: voice cloning from non-WAV files breaks without it (see v1.4.4).

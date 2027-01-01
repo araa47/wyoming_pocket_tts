@@ -22,6 +22,7 @@
 ## Features
 
 - **Fast** — ~10x realtime on CPU, no GPU required; ~10-12x realtime with an optional NVIDIA GPU
+- **Streaming** — speaks the first sentence while Home Assistant is still sending the rest of the reply
 - **Voice Cloning** — clone any voice from 15-30 seconds of audio
 - **Multi-language** — English, French, German, Portuguese, Italian, and Spanish
 - **Local** — 100% on-device, no cloud dependency

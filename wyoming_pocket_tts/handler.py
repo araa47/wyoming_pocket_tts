@@ -5,11 +5,19 @@ import logging
 from pathlib import Path
 
 from pocket_tts import TTSModel
+from sentence_stream import SentenceBoundaryDetector
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
 from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
 from wyoming.server import AsyncEventHandler
-from wyoming.tts import Synthesize
+from wyoming.tts import (
+    Synthesize,
+    SynthesizeChunk,
+    SynthesizeStart,
+    SynthesizeStop,
+    SynthesizeStopped,
+    SynthesizeVoice,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -260,6 +268,11 @@ def load_voice(model: TTSModel, name: str, voices_dir: str):
 class PocketTTSEventHandler(AsyncEventHandler):
     """Handle Wyoming TTS events with Pocket TTS."""
 
+    # Streaming text input (synthesize-start / -chunk / -stop). The detector is
+    # set only while a text stream is open.
+    _sentences: "SentenceBoundaryDetector | None" = None
+    _stream_voice: "SynthesizeVoice | None" = None
+
     def __init__(
         self,
         wyoming_info: Info,
@@ -325,157 +338,192 @@ class PocketTTSEventHandler(AsyncEventHandler):
             _LOGGER.debug("Sent info in response to describe")
             return True
 
-        if Synthesize.is_type(event.type):
-            synthesize = Synthesize.from_event(event)
-            _LOGGER.debug(
-                "Synthesize request: text=%s, voice=%s",
-                synthesize.text,
-                synthesize.voice,
-            )
+        if SynthesizeStart.is_type(event.type):
+            self._sentences = SentenceBoundaryDetector()
+            self._stream_voice = SynthesizeStart.from_event(event).voice
+            await self._write_audio_start()
+            return True
 
-            voice_name = self._resolve_voice_name(synthesize)
+        if SynthesizeChunk.is_type(event.type):
+            if self._sentences is not None:
+                chunk = SynthesizeChunk.from_event(event)
+                for sentence in self._sentences.add_chunk(chunk.text):
+                    await self._speak_sentence(sentence)
+            return True
 
-            _LOGGER.info(
-                "Generating speech with voice: %s, language: %s",
-                voice_name,
-                self.cli_args.language,
-            )
-
-            # Get voice state (preset or custom), loading on-demand if not
-            # preloaded. The load runs in a worker thread so the event loop
-            # stays free to serve other connections (including the Docker
-            # healthcheck's describe probe) while a slow custom-voice load or
-            # gated HF weights download is in progress.
-            voice_state = await self._get_or_load_voice(voice_name)
-            if voice_state is None:
-                fallback_voice = self._fallback_voice_name()
-                if voice_name != fallback_voice:
-                    _LOGGER.warning(
-                        "Voice '%s' not found or unavailable, using fallback preset: %s",
-                        voice_name,
-                        fallback_voice,
-                    )
-                    voice_name = fallback_voice
-                    voice_state = await self._get_or_load_voice(voice_name)
-
-            if voice_state is None:
-                _LOGGER.error(
-                    "No voice state available! Make sure voice files exist in %s",
-                    self.cli_args.voices_dir,
-                )
-                return True
-
-            text = (synthesize.text or "").strip()
-            sample_rate = self.model.sample_rate
-            sample_width = 2  # 16-bit
-            channels = 1  # mono
-
-            if not text:
-                # Nothing to say: still send a well-formed (empty) audio response
-                # so Home Assistant's pipeline completes cleanly.
-                await self.write_event(
-                    AudioStart(
-                        rate=sample_rate, width=sample_width, channels=channels
-                    ).event()
-                )
+        if SynthesizeStop.is_type(event.type):
+            if self._sentences is not None:
+                await self._speak_sentence(self._sentences.finish())
+                self._sentences = None
                 await self.write_event(AudioStop().event())
-                return True
+                await self.write_event(SynthesizeStopped().event())
+            return True
 
-            # Stream audio as it is produced, so Home Assistant can begin playback
-            # while the rest is still being synthesized. Pocket TTS runs at ~real
-            # time on CPU, so buffering the whole clip first delayed all audio by
-            # its full duration and could trip HA's TTS timeout on long replies.
-            #
-            # The streaming loop is inlined here (rather than in a separate async
-            # generator) so that on early exit -- cancellation or a mid-stream
-            # error -- the worker thread's in-flight model step and the generator
-            # itself are cleaned up *before* the generation lock is released. An
-            # async generator's ``finally`` does not run synchronously on
-            # consumer cancellation (PEP 525 finalization is deferred to GC), so
-            # by the time it ran the lock would already be free and a second
-            # request could start using the shared model concurrently.
-            stream = self.model.generate_audio_stream(voice_state, text)
-
-            def next_chunk_bytes() -> "bytes | None":
-                # Pull and convert one chunk; runs in a worker thread. Returns
-                # None when the generator is exhausted. chunk is a torch.Tensor
-                # of float samples in [-1, 1] -> 16-bit PCM bytes.
-                chunk = next(stream, None)
-                if chunk is None:
-                    return None
-                return (
-                    (chunk.clamp(-1.0, 1.0).cpu().numpy() * 32767)
-                    .astype("int16")
-                    .tobytes()
-                )
-
-            audio_started = False
-            try:
-                async with _generation_lock():
-                    pending: "asyncio.Task[bytes | None] | None" = None
-                    try:
-                        await self.write_event(
-                            AudioStart(
-                                rate=sample_rate, width=sample_width, channels=channels
-                            ).event()
-                        )
-                        audio_started = True
-                        chunk_count = 0
-                        while True:
-                            # Shielded so that if this handler is cancelled, the
-                            # task keeps running and we can still await its
-                            # completion in the finally below -- an un-shielded
-                            # cancelled future can never tell us when the worker
-                            # thread has actually left the model.
-                            pending = asyncio.ensure_future(
-                                asyncio.to_thread(next_chunk_bytes)
-                            )
-                            audio_bytes = await asyncio.shield(pending)
-                            pending = None
-                            if audio_bytes is None:
-                                break
-                            await self.write_event(
-                                AudioChunk(
-                                    audio=audio_bytes,
-                                    rate=sample_rate,
-                                    width=sample_width,
-                                    channels=channels,
-                                ).event()
-                            )
-                            chunk_count += 1
-                        await self.write_event(AudioStop().event())
-                        _LOGGER.info("Streamed %d audio chunk(s)", chunk_count)
-                    finally:
-                        # Must finish BEFORE the lock is released: a worker
-                        # thread may still be inside the model's generator.
-                        if pending is not None:
-                            await asyncio.shield(asyncio.wait({pending}))
-                            if (
-                                not pending.cancelled()
-                                and pending.exception() is not None
-                            ):
-                                _LOGGER.debug(
-                                    "Generator step failed during cleanup: %s",
-                                    pending.exception(),
-                                )
-                        # pocket-tts annotates the stream as a plain Iterator,
-                        # but it is a generator at runtime and needs closing.
-                        close = getattr(stream, "close", None)
-                        if close is not None:
-                            await asyncio.shield(asyncio.to_thread(close))
-            except Exception as e:
-                _LOGGER.exception("Error generating audio: %s", e)
-                if audio_started:
-                    # Best-effort: complete the Wyoming audio framing so HA's
-                    # pipeline ends now instead of waiting for its TTS timeout.
-                    try:
-                        await self.write_event(AudioStop().event())
-                    except Exception:
-                        _LOGGER.debug(
-                            "Could not send AudioStop after error", exc_info=True
-                        )
+        if Synthesize.is_type(event.type):
+            # Inside a text stream this is a copy of the whole message, sent for
+            # servers without streaming support. It has been spoken already.
+            if self._sentences is None:
+                await self._synthesize(Synthesize.from_event(event))
+            return True
 
         return True
+
+    async def _write_audio_start(self) -> None:
+        await self.write_event(
+            AudioStart(rate=self.model.sample_rate, width=2, channels=1).event()
+        )
+
+    async def _speak_sentence(self, sentence: str) -> None:
+        """Speak one sentence of an open text stream."""
+        if sentence.strip():
+            await self._synthesize(
+                Synthesize(text=sentence, voice=self._stream_voice), framed=False
+            )
+
+    async def _synthesize(self, synthesize: Synthesize, framed: bool = True) -> None:
+        """Generate audio for one piece of text.
+
+        ``framed`` sends AudioStart/AudioStop around the audio. A text stream
+        sends one pair around all of its sentences instead.
+        """
+        _LOGGER.debug(
+            "Synthesize request: text=%s, voice=%s",
+            synthesize.text,
+            synthesize.voice,
+        )
+
+        voice_name = self._resolve_voice_name(synthesize)
+
+        _LOGGER.info(
+            "Generating speech with voice: %s, language: %s",
+            voice_name,
+            self.cli_args.language,
+        )
+
+        # Get voice state (preset or custom), loading on-demand if not
+        # preloaded. The load runs in a worker thread so the event loop
+        # stays free to serve other connections (including the Docker
+        # healthcheck's describe probe) while a slow custom-voice load or
+        # gated HF weights download is in progress.
+        voice_state = await self._get_or_load_voice(voice_name)
+        if voice_state is None:
+            fallback_voice = self._fallback_voice_name()
+            if voice_name != fallback_voice:
+                _LOGGER.warning(
+                    "Voice '%s' not found or unavailable, using fallback preset: %s",
+                    voice_name,
+                    fallback_voice,
+                )
+                voice_name = fallback_voice
+                voice_state = await self._get_or_load_voice(voice_name)
+
+        if voice_state is None:
+            _LOGGER.error(
+                "No voice state available! Make sure voice files exist in %s",
+                self.cli_args.voices_dir,
+            )
+            return
+
+        text = (synthesize.text or "").strip()
+        sample_rate = self.model.sample_rate
+        sample_width = 2  # 16-bit
+        channels = 1  # mono
+
+        if not text:
+            # Nothing to say: still send a well-formed (empty) audio response
+            # so Home Assistant's pipeline completes cleanly.
+            await self.write_event(
+                AudioStart(
+                    rate=sample_rate, width=sample_width, channels=channels
+                ).event()
+            )
+            await self.write_event(AudioStop().event())
+            return
+
+        # Stream audio as it is produced, so Home Assistant can begin playback
+        # while the rest is still being synthesized. Pocket TTS runs at ~real
+        # time on CPU, so buffering the whole clip first delayed all audio by
+        # its full duration and could trip HA's TTS timeout on long replies.
+        #
+        # The streaming loop is inlined here (rather than in a separate async
+        # generator) so that on early exit -- cancellation or a mid-stream
+        # error -- the worker thread's in-flight model step and the generator
+        # itself are cleaned up *before* the generation lock is released. An
+        # async generator's ``finally`` does not run synchronously on
+        # consumer cancellation (PEP 525 finalization is deferred to GC), so
+        # by the time it ran the lock would already be free and a second
+        # request could start using the shared model concurrently.
+        stream = self.model.generate_audio_stream(voice_state, text)
+
+        def next_chunk_bytes() -> "bytes | None":
+            # Pull and convert one chunk; runs in a worker thread. Returns
+            # None when the generator is exhausted. chunk is a torch.Tensor
+            # of float samples in [-1, 1] -> 16-bit PCM bytes.
+            chunk = next(stream, None)
+            if chunk is None:
+                return None
+            return (
+                (chunk.clamp(-1.0, 1.0).cpu().numpy() * 32767).astype("int16").tobytes()
+            )
+
+        audio_started = False
+        try:
+            async with _generation_lock():
+                pending: "asyncio.Task[bytes | None] | None" = None
+                try:
+                    if framed:
+                        await self._write_audio_start()
+                        audio_started = True
+                    chunk_count = 0
+                    while True:
+                        # Shielded so that if this handler is cancelled, the
+                        # task keeps running and we can still await its
+                        # completion in the finally below -- an un-shielded
+                        # cancelled future can never tell us when the worker
+                        # thread has actually left the model.
+                        pending = asyncio.ensure_future(
+                            asyncio.to_thread(next_chunk_bytes)
+                        )
+                        audio_bytes = await asyncio.shield(pending)
+                        pending = None
+                        if audio_bytes is None:
+                            break
+                        await self.write_event(
+                            AudioChunk(
+                                audio=audio_bytes,
+                                rate=sample_rate,
+                                width=sample_width,
+                                channels=channels,
+                            ).event()
+                        )
+                        chunk_count += 1
+                    if framed:
+                        await self.write_event(AudioStop().event())
+                    _LOGGER.info("Streamed %d audio chunk(s)", chunk_count)
+                finally:
+                    # Must finish BEFORE the lock is released: a worker
+                    # thread may still be inside the model's generator.
+                    if pending is not None:
+                        await asyncio.shield(asyncio.wait({pending}))
+                        if not pending.cancelled() and pending.exception() is not None:
+                            _LOGGER.debug(
+                                "Generator step failed during cleanup: %s",
+                                pending.exception(),
+                            )
+                    # pocket-tts annotates the stream as a plain Iterator,
+                    # but it is a generator at runtime and needs closing.
+                    close = getattr(stream, "close", None)
+                    if close is not None:
+                        await asyncio.shield(asyncio.to_thread(close))
+        except Exception as e:
+            _LOGGER.exception("Error generating audio: %s", e)
+            if audio_started:
+                # Best-effort: complete the Wyoming audio framing so HA's
+                # pipeline ends now instead of waiting for its TTS timeout.
+                try:
+                    await self.write_event(AudioStop().event())
+                except Exception:
+                    _LOGGER.debug("Could not send AudioStop after error", exc_info=True)
 
 
 def get_wyoming_info(voices: list[str], language: str = DEFAULT_LANGUAGE) -> Info:
@@ -511,6 +559,7 @@ def get_wyoming_info(voices: list[str], language: str = DEFAULT_LANGUAGE) -> Inf
                 description="Pocket TTS - Fast CPU-based TTS with voice cloning",
                 version=__version__,
                 voices=tts_voices,
+                supports_synthesize_streaming=True,
             )
         ]
     )
